@@ -947,6 +947,53 @@ describe("V3 consolidation trigger", () => {
 			expect(pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" });
 		});
 
+		it("backs off from a rate-limited primary across passes without re-warning, then resets on recovery", async () => {
+			const obs1 = observation("cccccccccccc", { sourceEntryIds: ["raw-1"], tokenCount: 4 });
+			const obs2 = observation("dddddddddddd", { sourceEntryIds: ["raw-2"], tokenCount: 4 });
+			const obs3 = observation("eeeeeeeeeeee", { sourceEntryIds: ["raw-3"], tokenCount: 4 });
+			mockAgents.runObserver
+				.mockRejectedValueOnce(new ObserverStreamError("error", "429 Too Many Requests"))
+				.mockResolvedValueOnce([obs1])
+				.mockResolvedValueOnce([obs2])
+				.mockResolvedValueOnce([obs3]);
+			const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
+			const { fire, runLaunchedWork, runtime, ctx, addEntries } = setup({ entries, observeAfterTokens: 1, reflectAfterTokens: 999 });
+			const fallbackResult = {
+				ok: true as const,
+				model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+				apiKey: "go-key",
+			};
+			runtime.resolveFallbackModel.mockResolvedValue(fallbackResult);
+
+			// Pass 1: primary rate-limits -> falls back, warns once, enters 5m backoff.
+			fire();
+			await runLaunchedWork();
+			expect(mockAgents.runObserver).toHaveBeenCalledTimes(2);
+			expect(runtime.primaryRateLimitBackoff?.failures).toBe(1);
+			expect(ctx.ui.notify).toHaveBeenCalledWith(
+				expect.stringContaining("using fallback for 5m"),
+				"warning",
+			);
+
+			// Pass 2 (still in backoff): skips primary, uses fallback silently.
+			ctx.ui.notify.mockClear();
+			addEntries(textCustomMessage("raw-2", "bbbbbbbb"));
+			fire();
+			await runLaunchedWork();
+			expect(mockAgents.runObserver).toHaveBeenCalledTimes(3);
+			expect(mockAgents.runObserver).toHaveBeenLastCalledWith(expect.objectContaining({ apiKey: "go-key" }));
+			expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.anything(), "warning");
+
+			// Pass 3 (backoff expired): tries primary again, succeeds, clears backoff.
+			runtime.primaryRateLimitBackoff!.until = Date.now() - 1;
+			addEntries(textCustomMessage("raw-3", "cccccccc"));
+			fire();
+			await runLaunchedWork();
+			expect(mockAgents.runObserver).toHaveBeenCalledTimes(4);
+			expect(mockAgents.runObserver).toHaveBeenLastCalledWith(expect.objectContaining({ apiKey: "key" }));
+			expect(runtime.primaryRateLimitBackoff).toBeUndefined();
+		});
+
 		it("retries the dropper once with the fallback model after a primary error", async () => {
 			const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
 			mockAgents.runReflector.mockResolvedValueOnce([newRef]);

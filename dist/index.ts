@@ -2758,6 +2758,261 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
   return acceptedReflections.length > 0 ? acceptedReflections : void 0;
 }
 
+// src/runtime.ts
+function hasUsableAuth(auth) {
+  if (typeof auth.apiKey === "string" && auth.apiKey.length > 0) return true;
+  return countUsableHeaders(auth.headers) > 0;
+}
+function countHeaders(headers) {
+  return headers && typeof headers === "object" ? Object.keys(headers).length : 0;
+}
+function countUsableHeaders(headers) {
+  if (!headers || typeof headers !== "object") return 0;
+  return Object.values(headers).filter(
+    (value) => typeof value === "string" && value.length > 0
+  ).length;
+}
+var MAX_NOTIFY_ERROR_CHARS = 200;
+function formatNotifyError(message) {
+  const flattened = message.replace(/\s+/g, " ").trim();
+  return flattened.length > MAX_NOTIFY_ERROR_CHARS ? `${flattened.slice(0, MAX_NOTIFY_ERROR_CHARS)}\u2026` : flattened;
+}
+var AVAILABILITY_RECHECK_TIMEOUT_MS = 5e3;
+var AVAILABILITY_RECHECK_REARM_MS = 6e4;
+function hasConfiguredProviderCredential(registry, model) {
+  try {
+    return registry.hasConfiguredAuth?.(model) === true;
+  } catch {
+    return false;
+  }
+}
+var Runtime = class {
+  config = { ...DEFAULTS };
+  configLoaded = false;
+  consolidationInFlight = false;
+  consolidationPromise = null;
+  consolidationPhase;
+  /** Aborts the in-flight consolidation run's model calls (see `consolidateWhenIdle`). */
+  consolidationAbortController;
+  compactInFlight = false;
+  compactHookInFlight = false;
+  resolveFailureNotified = false;
+  lastObserverError;
+  lastReflectorError;
+  lastDropperError;
+  /** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
+  availabilityRecheckedAt = /* @__PURE__ */ new Map();
+  /** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
+  observerEmptyBackoff;
+  /** Exponential backoff when the primary model hits a rate-limit / quota / capacity error. */
+  primaryRateLimitBackoff;
+  ensureConfig(cwd) {
+    if (this.configLoaded) return;
+    this.config = loadConfig(cwd);
+    this.configLoaded = true;
+  }
+  /**
+   * Resolve the model memory workers should use.
+   *
+   * Order: `config.model` (falling back to the session model when it is absent
+   * from Pi's registry), then `config.fallbackModel` when the primary resolution
+   * fails. With no fallback configured the primary reason is returned unchanged;
+   * with a configured-but-broken fallback both reasons are reported.
+   */
+  async resolveModel(ctx) {
+    const primary = await this.resolvePrimaryModel(ctx);
+    if (primary.ok) return primary;
+    const fallback = await this.resolveFallbackModel(ctx);
+    if (!fallback.ok) {
+      return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
+    }
+    const target = this.config.fallbackModel;
+    const provider = fallback.model.provider ?? target?.provider ?? "unknown";
+    const id = fallback.model.id ?? target?.id ?? "unknown";
+    if (ctx.hasUI && ctx.ui) {
+      ctx.ui.notify(
+        `Observational memory: primary model unavailable (${primary.reason}); using fallback ${provider}/${id}`,
+        "warning"
+      );
+    }
+    debugLog("resolve.fallback_used", { provider, id, primaryFailure: primary.reason });
+    return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
+  }
+  /** `config.model` when it resolves in Pi's registry, otherwise the session model. */
+  async resolvePrimaryModel(ctx) {
+    let model = ctx.model;
+    if (this.config.model) {
+      const configured = ctx.modelRegistry.find(this.config.model.provider, this.config.model.id);
+      if (configured) {
+        model = configured;
+      } else if (ctx.hasUI && ctx.ui) {
+        ctx.ui.notify(
+          `Observational memory: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
+          "warning"
+        );
+      }
+    }
+    if (!model) return { ok: false, reason: "no model available (session has no model and no observational-memory model configured)" };
+    return this.resolveCandidate(ctx, model);
+  }
+  /**
+   * Resolve `config.fallbackModel` with the same auth rules as the primary path.
+   * Exposed so the consolidation stages can retry a failed model call once.
+   * Returns `ok: false` when unset, identical to the configured primary, absent
+   * from the registry, or carrying no usable credentials.
+   */
+  async resolveFallbackModel(ctx) {
+    const target = this.config.fallbackModel;
+    if (!target) return { ok: false, reason: "no fallback model configured" };
+    const configured = this.config.model;
+    const configuredResolved = configured ? ctx.modelRegistry.find(configured.provider, configured.id) : void 0;
+    const effectivePrimary = configuredResolved ?? ctx.model;
+    if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
+      return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };
+    }
+    const model = ctx.modelRegistry.find(target.provider, target.id);
+    if (!model) return { ok: false, reason: `fallback model ${target.provider}/${target.id} not found` };
+    return this.resolveCandidate(ctx, model);
+  }
+  /** Apply Pi's request-auth acceptance rule to one already-selected model. */
+  async resolveCandidate(ctx, model) {
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    const provider = model.provider ?? "unknown";
+    const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
+    const usable = hasUsableAuth(auth);
+    const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
+    let providerCredentialConfigured = hasConfiguredProviderCredential(ctx.modelRegistry, model);
+    if (auth.ok === true && !usable && !isOAuth && !resolvedEmptyApiKey && !providerCredentialConfigured) {
+      providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider);
+    }
+    const signsAtRequestTime = auth.ok === true && !isOAuth && !resolvedEmptyApiKey && providerCredentialConfigured;
+    if (!auth.ok || !usable && !signsAtRequestTime) {
+      const reason = isOAuth ? `authentication failed for provider "${provider}" \u2014 OAuth credentials may have expired; run '/login ${provider}' to re-authenticate` : `no API key or auth headers for provider "${provider}"`;
+      debugLog("resolve.rejected", {
+        provider,
+        reason,
+        authOk: auth.ok === true,
+        hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
+        resolvedEmptyApiKey,
+        headerCount: countHeaders(auth.headers),
+        usableHeaderCount: countUsableHeaders(auth.headers),
+        isOAuth,
+        providerCredentialConfigured,
+        signsAtRequestTime
+      });
+      return { ok: false, reason };
+    }
+    if (!usable) {
+      debugLog("resolve.request_time_signing", { provider, providerCredentialConfigured });
+    }
+    const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+    return {
+      ok: true,
+      model: requestModel,
+      apiKey: auth.apiKey,
+      headers: auth.headers,
+      env: auth.env,
+      baseUrl: auth.baseUrl
+    };
+  }
+  /**
+   * Re-check one provider's credential live, then re-read pi's snapshot.
+   *
+   * Implements the second half of pi's own auth gate for the only case that needs it: an
+   * otherwise-ambient-looking resolution whose provider is missing from a stale or never
+   * populated availability snapshot. Bounded and rate-limited; never throws.
+   */
+  async recheckProviderCredential(registry, model, provider) {
+    const last = this.availabilityRecheckedAt.get(provider);
+    const now = Date.now();
+    if (last !== void 0 && now - last < AVAILABILITY_RECHECK_REARM_MS) return false;
+    this.availabilityRecheckedAt.set(provider, now);
+    const refresh = registry.refresh;
+    if (typeof refresh !== "function") {
+      debugLog("resolve.availability_recheck", { provider, refreshed: false, reason: "registry exposes no refresh()" });
+      return false;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AVAILABILITY_RECHECK_TIMEOUT_MS);
+    let refreshError;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        refresh.call(registry, { allowNetwork: false, providers: [provider], signal: controller.signal }),
+        new Promise((resolve) => {
+          controller.signal.addEventListener("abort", () => {
+            timedOut = true;
+            resolve();
+          });
+        })
+      ]);
+    } catch (error) {
+      refreshError = error instanceof Error ? error.message : String(error);
+    } finally {
+      clearTimeout(timer);
+    }
+    const recovered = hasConfiguredProviderCredential(registry, model);
+    debugLog("resolve.availability_recheck", {
+      provider,
+      refreshed: refreshError === void 0 && !timedOut,
+      recovered,
+      elapsedMs: Date.now() - now,
+      timedOut,
+      ...refreshError === void 0 ? {} : { refreshError }
+    });
+    return recovered;
+  }
+  launchConsolidationTask(ctx, work) {
+    this.consolidationInFlight = true;
+    this.consolidationPhase = void 0;
+    this.lastObserverError = void 0;
+    this.lastReflectorError = void 0;
+    this.lastDropperError = void 0;
+    const controller = new AbortController();
+    this.consolidationAbortController = controller;
+    const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
+      this.consolidationInFlight = false;
+      this.consolidationPhase = void 0;
+      if (this.consolidationAbortController === controller) this.consolidationAbortController = void 0;
+      if (this.consolidationPromise === promise) this.consolidationPromise = null;
+    });
+    this.consolidationPromise = promise;
+    return promise;
+  }
+  /** Abort the in-flight consolidation run, if any. Returns true when one was running. */
+  abortConsolidation() {
+    const controller = this.consolidationAbortController;
+    if (!controller || !this.consolidationInFlight) return false;
+    controller.abort();
+    return true;
+  }
+  recordConsolidationStageError(ctx, phase, error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (phase === "observer") this.lastObserverError = message;
+    if (phase === "reflector") this.lastReflectorError = message;
+    if (phase === "dropper") this.lastDropperError = message;
+    if (ctx.hasUI && ctx.ui)
+      ctx.ui.notify(`Observational memory: ${phase} failed: ${formatNotifyError(message)}`, "warning");
+    return message;
+  }
+  launchTrackedTask(ctx, label, work, onFinally) {
+    const hasUI = ctx.hasUI;
+    const ui = ctx.ui;
+    return (async () => {
+      let errorMessage;
+      try {
+        await work();
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message : String(error);
+        if (hasUI && ui)
+          ui.notify(`Observational memory: ${label} failed: ${formatNotifyError(errorMessage)}`, "warning");
+      } finally {
+        onFinally(errorMessage);
+      }
+    })();
+  }
+};
+
 // src/hooks/consolidation-trigger.ts
 function sourceEntriesAfter(entries, index) {
   return entries.slice(index + 1).filter(isSourceEntry);
@@ -2833,6 +3088,9 @@ function observerChunkContextWindow(runtime, ctx, resolved) {
   if (usableFallback === void 0) return usablePrimary;
   return Math.min(usablePrimary, usableFallback);
 }
+var PRIMARY_BACKOFF_BASE_MS = 5 * 6e4;
+var PRIMARY_BACKOFF_MAX_MS = 30 * 6e4;
+var RATE_LIMIT_ERROR_RE = /\b(429|529|rate[_ -]?limit|too many requests|quota|resource[_ -]?exhausted|overloaded)\b/i;
 function makeModelResolver(runtime, ctx) {
   let cached;
   let fallbackActive;
@@ -2840,6 +3098,15 @@ function makeModelResolver(runtime, ctx) {
     if (fallbackActive) {
       runtime.resolveFailureNotified = false;
       return fallbackActive;
+    }
+    const backoff = runtime.primaryRateLimitBackoff;
+    if (backoff && Date.now() < backoff.until) {
+      const fallback = await resolveFallback(stage);
+      if (fallback) {
+        runtime.resolveFailureNotified = false;
+        debugLog(`${stage}.primary_backoff_active`, { until: backoff.until, failures: backoff.failures });
+        return fallback;
+      }
     }
     cached ??= await runtime.resolveModel({
       model: ctx.model,
@@ -2884,25 +3151,41 @@ function makeModelResolver(runtime, ctx) {
     });
     return resolved;
   };
-  return { resolve, resolveFallback };
+  const onPrimarySuccess = () => {
+    runtime.primaryRateLimitBackoff = void 0;
+  };
+  const onPrimaryRateLimit = (message) => {
+    if (!RATE_LIMIT_ERROR_RE.test(message)) return void 0;
+    const failures = (runtime.primaryRateLimitBackoff?.failures ?? 0) + 1;
+    const backoffMs = Math.min(PRIMARY_BACKOFF_BASE_MS * 2 ** (failures - 1), PRIMARY_BACKOFF_MAX_MS);
+    runtime.primaryRateLimitBackoff = { until: Date.now() + backoffMs, failures };
+    return backoffMs;
+  };
+  return { resolve, resolveFallback, onPrimarySuccess, onPrimaryRateLimit };
 }
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal) {
   try {
-    return await work(resolved);
+    const result = await work(resolved);
+    if (resolved.fallbackUsed !== true) resolver.onPrimarySuccess();
+    return result;
   } catch (primaryError) {
     if (signal?.aborted) throw primaryError;
     if (resolved.fallbackUsed === true) throw primaryError;
     const fallback = await resolver.resolveFallback(stage);
     if (!fallback) throw primaryError;
     const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
+    const backoffMs = resolver.onPrimaryRateLimit(message);
     debugLog(`${stage}.fallback_retry`, {
       primaryError: message,
+      backoffMs,
       provider: fallback.model?.provider,
       id: fallback.model?.id
     });
     if (ctx.hasUI && ctx.ui) {
+      const shortMessage = formatNotifyError(message);
+      const detail = backoffMs ? `using fallback for ${Math.round(backoffMs / 6e4)}m` : "retrying with fallback model";
       ctx.ui.notify(
-        `Observational memory: ${stage} failed (${message}); retrying with fallback model`,
+        `Observational memory: ${stage} failed (${shortMessage}); ${detail}`,
         "warning"
       );
     }
@@ -3274,259 +3557,6 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
   if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
   return "continue";
 }
-
-// src/runtime.ts
-function hasUsableAuth(auth) {
-  if (typeof auth.apiKey === "string" && auth.apiKey.length > 0) return true;
-  return countUsableHeaders(auth.headers) > 0;
-}
-function countHeaders(headers) {
-  return headers && typeof headers === "object" ? Object.keys(headers).length : 0;
-}
-function countUsableHeaders(headers) {
-  if (!headers || typeof headers !== "object") return 0;
-  return Object.values(headers).filter(
-    (value) => typeof value === "string" && value.length > 0
-  ).length;
-}
-var MAX_NOTIFY_ERROR_CHARS = 200;
-function formatNotifyError(message) {
-  const flattened = message.replace(/\s+/g, " ").trim();
-  return flattened.length > MAX_NOTIFY_ERROR_CHARS ? `${flattened.slice(0, MAX_NOTIFY_ERROR_CHARS)}\u2026` : flattened;
-}
-var AVAILABILITY_RECHECK_TIMEOUT_MS = 5e3;
-var AVAILABILITY_RECHECK_REARM_MS = 6e4;
-function hasConfiguredProviderCredential(registry, model) {
-  try {
-    return registry.hasConfiguredAuth?.(model) === true;
-  } catch {
-    return false;
-  }
-}
-var Runtime = class {
-  config = { ...DEFAULTS };
-  configLoaded = false;
-  consolidationInFlight = false;
-  consolidationPromise = null;
-  consolidationPhase;
-  /** Aborts the in-flight consolidation run's model calls (see `consolidateWhenIdle`). */
-  consolidationAbortController;
-  compactInFlight = false;
-  compactHookInFlight = false;
-  resolveFailureNotified = false;
-  lastObserverError;
-  lastReflectorError;
-  lastDropperError;
-  /** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
-  availabilityRecheckedAt = /* @__PURE__ */ new Map();
-  /** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
-  observerEmptyBackoff;
-  ensureConfig(cwd) {
-    if (this.configLoaded) return;
-    this.config = loadConfig(cwd);
-    this.configLoaded = true;
-  }
-  /**
-   * Resolve the model memory workers should use.
-   *
-   * Order: `config.model` (falling back to the session model when it is absent
-   * from Pi's registry), then `config.fallbackModel` when the primary resolution
-   * fails. With no fallback configured the primary reason is returned unchanged;
-   * with a configured-but-broken fallback both reasons are reported.
-   */
-  async resolveModel(ctx) {
-    const primary = await this.resolvePrimaryModel(ctx);
-    if (primary.ok) return primary;
-    const fallback = await this.resolveFallbackModel(ctx);
-    if (!fallback.ok) {
-      return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
-    }
-    const target = this.config.fallbackModel;
-    const provider = fallback.model.provider ?? target?.provider ?? "unknown";
-    const id = fallback.model.id ?? target?.id ?? "unknown";
-    if (ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(
-        `Observational memory: primary model unavailable (${primary.reason}); using fallback ${provider}/${id}`,
-        "warning"
-      );
-    }
-    debugLog("resolve.fallback_used", { provider, id, primaryFailure: primary.reason });
-    return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
-  }
-  /** `config.model` when it resolves in Pi's registry, otherwise the session model. */
-  async resolvePrimaryModel(ctx) {
-    let model = ctx.model;
-    if (this.config.model) {
-      const configured = ctx.modelRegistry.find(this.config.model.provider, this.config.model.id);
-      if (configured) {
-        model = configured;
-      } else if (ctx.hasUI && ctx.ui) {
-        ctx.ui.notify(
-          `Observational memory: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
-          "warning"
-        );
-      }
-    }
-    if (!model) return { ok: false, reason: "no model available (session has no model and no observational-memory model configured)" };
-    return this.resolveCandidate(ctx, model);
-  }
-  /**
-   * Resolve `config.fallbackModel` with the same auth rules as the primary path.
-   * Exposed so the consolidation stages can retry a failed model call once.
-   * Returns `ok: false` when unset, identical to the configured primary, absent
-   * from the registry, or carrying no usable credentials.
-   */
-  async resolveFallbackModel(ctx) {
-    const target = this.config.fallbackModel;
-    if (!target) return { ok: false, reason: "no fallback model configured" };
-    const configured = this.config.model;
-    const configuredResolved = configured ? ctx.modelRegistry.find(configured.provider, configured.id) : void 0;
-    const effectivePrimary = configuredResolved ?? ctx.model;
-    if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
-      return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };
-    }
-    const model = ctx.modelRegistry.find(target.provider, target.id);
-    if (!model) return { ok: false, reason: `fallback model ${target.provider}/${target.id} not found` };
-    return this.resolveCandidate(ctx, model);
-  }
-  /** Apply Pi's request-auth acceptance rule to one already-selected model. */
-  async resolveCandidate(ctx, model) {
-    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-    const provider = model.provider ?? "unknown";
-    const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
-    const usable = hasUsableAuth(auth);
-    const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
-    let providerCredentialConfigured = hasConfiguredProviderCredential(ctx.modelRegistry, model);
-    if (auth.ok === true && !usable && !isOAuth && !resolvedEmptyApiKey && !providerCredentialConfigured) {
-      providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider);
-    }
-    const signsAtRequestTime = auth.ok === true && !isOAuth && !resolvedEmptyApiKey && providerCredentialConfigured;
-    if (!auth.ok || !usable && !signsAtRequestTime) {
-      const reason = isOAuth ? `authentication failed for provider "${provider}" \u2014 OAuth credentials may have expired; run '/login ${provider}' to re-authenticate` : `no API key or auth headers for provider "${provider}"`;
-      debugLog("resolve.rejected", {
-        provider,
-        reason,
-        authOk: auth.ok === true,
-        hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
-        resolvedEmptyApiKey,
-        headerCount: countHeaders(auth.headers),
-        usableHeaderCount: countUsableHeaders(auth.headers),
-        isOAuth,
-        providerCredentialConfigured,
-        signsAtRequestTime
-      });
-      return { ok: false, reason };
-    }
-    if (!usable) {
-      debugLog("resolve.request_time_signing", { provider, providerCredentialConfigured });
-    }
-    const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-    return {
-      ok: true,
-      model: requestModel,
-      apiKey: auth.apiKey,
-      headers: auth.headers,
-      env: auth.env,
-      baseUrl: auth.baseUrl
-    };
-  }
-  /**
-   * Re-check one provider's credential live, then re-read pi's snapshot.
-   *
-   * Implements the second half of pi's own auth gate for the only case that needs it: an
-   * otherwise-ambient-looking resolution whose provider is missing from a stale or never
-   * populated availability snapshot. Bounded and rate-limited; never throws.
-   */
-  async recheckProviderCredential(registry, model, provider) {
-    const last = this.availabilityRecheckedAt.get(provider);
-    const now = Date.now();
-    if (last !== void 0 && now - last < AVAILABILITY_RECHECK_REARM_MS) return false;
-    this.availabilityRecheckedAt.set(provider, now);
-    const refresh = registry.refresh;
-    if (typeof refresh !== "function") {
-      debugLog("resolve.availability_recheck", { provider, refreshed: false, reason: "registry exposes no refresh()" });
-      return false;
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), AVAILABILITY_RECHECK_TIMEOUT_MS);
-    let refreshError;
-    let timedOut = false;
-    try {
-      await Promise.race([
-        refresh.call(registry, { allowNetwork: false, providers: [provider], signal: controller.signal }),
-        new Promise((resolve) => {
-          controller.signal.addEventListener("abort", () => {
-            timedOut = true;
-            resolve();
-          });
-        })
-      ]);
-    } catch (error) {
-      refreshError = error instanceof Error ? error.message : String(error);
-    } finally {
-      clearTimeout(timer);
-    }
-    const recovered = hasConfiguredProviderCredential(registry, model);
-    debugLog("resolve.availability_recheck", {
-      provider,
-      refreshed: refreshError === void 0 && !timedOut,
-      recovered,
-      elapsedMs: Date.now() - now,
-      timedOut,
-      ...refreshError === void 0 ? {} : { refreshError }
-    });
-    return recovered;
-  }
-  launchConsolidationTask(ctx, work) {
-    this.consolidationInFlight = true;
-    this.consolidationPhase = void 0;
-    this.lastObserverError = void 0;
-    this.lastReflectorError = void 0;
-    this.lastDropperError = void 0;
-    const controller = new AbortController();
-    this.consolidationAbortController = controller;
-    const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
-      this.consolidationInFlight = false;
-      this.consolidationPhase = void 0;
-      if (this.consolidationAbortController === controller) this.consolidationAbortController = void 0;
-      if (this.consolidationPromise === promise) this.consolidationPromise = null;
-    });
-    this.consolidationPromise = promise;
-    return promise;
-  }
-  /** Abort the in-flight consolidation run, if any. Returns true when one was running. */
-  abortConsolidation() {
-    const controller = this.consolidationAbortController;
-    if (!controller || !this.consolidationInFlight) return false;
-    controller.abort();
-    return true;
-  }
-  recordConsolidationStageError(ctx, phase, error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (phase === "observer") this.lastObserverError = message;
-    if (phase === "reflector") this.lastReflectorError = message;
-    if (phase === "dropper") this.lastDropperError = message;
-    if (ctx.hasUI && ctx.ui)
-      ctx.ui.notify(`Observational memory: ${phase} failed: ${formatNotifyError(message)}`, "warning");
-    return message;
-  }
-  launchTrackedTask(ctx, label, work, onFinally) {
-    const hasUI = ctx.hasUI;
-    const ui = ctx.ui;
-    return (async () => {
-      let errorMessage;
-      try {
-        await work();
-      } catch (error) {
-        errorMessage = error instanceof Error ? error.message : String(error);
-        if (hasUI && ui)
-          ui.notify(`Observational memory: ${label} failed: ${formatNotifyError(errorMessage)}`, "warning");
-      } finally {
-        onFinally(errorMessage);
-      }
-    })();
-  }
-};
 
 // src/tools/recall-observation.ts
 import { Type as Type4 } from "@earendil-works/pi-ai";

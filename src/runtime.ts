@@ -145,6 +145,8 @@ export class Runtime {
 		coverageId: string | undefined;
 		tokensAtEmpty: number;
 	} | undefined;
+	/** Exponential backoff when the primary model hits a rate-limit / quota / capacity error. */
+	primaryRateLimitBackoff: { until: number; failures: number } | undefined;
 
 	ensureConfig(cwd: string): void {
 		if (this.configLoaded) return;

@@ -5,7 +5,7 @@ import { ObserverStreamError, observeChunkWithThinkingRetry, runObserver } from 
 import { runReflector } from "../agents/reflector/agent.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
-import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
+import { formatNotifyError, type ConsolidationPhase, type ResolveCtx, type ResolveResult, type Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
@@ -180,10 +180,16 @@ function observerChunkContextWindow(runtime: Runtime, ctx: ConsolidationCtx, res
 	return Math.min(usablePrimary, usableFallback);
 }
 
+const PRIMARY_BACKOFF_BASE_MS = 5 * 60_000;
+const PRIMARY_BACKOFF_MAX_MS = 30 * 60_000;
+const RATE_LIMIT_ERROR_RE = /\b(429|529|rate[_ -]?limit|too many requests|quota|resource[_ -]?exhausted|overloaded)\b/i;
+
 type ModelResolver = {
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
 	resolveFallback: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
+	onPrimarySuccess: () => void;
+	onPrimaryRateLimit: (message: string) => number | undefined;
 };
 
 function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
@@ -196,6 +202,15 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 		if (fallbackActive) {
 			runtime.resolveFailureNotified = false;
 			return fallbackActive;
+		}
+		const backoff = runtime.primaryRateLimitBackoff;
+		if (backoff && Date.now() < backoff.until) {
+			const fallback = await resolveFallback(stage);
+			if (fallback) {
+				runtime.resolveFailureNotified = false;
+				debugLog(`${stage}.primary_backoff_active`, { until: backoff.until, failures: backoff.failures });
+				return fallback;
+			}
 		}
 		cached ??= await runtime.resolveModel({
 			model: ctx.model,
@@ -242,7 +257,19 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 		return resolved;
 	};
 
-	return { resolve, resolveFallback };
+	const onPrimarySuccess = () => {
+		runtime.primaryRateLimitBackoff = undefined;
+	};
+
+	const onPrimaryRateLimit = (message: string): number | undefined => {
+		if (!RATE_LIMIT_ERROR_RE.test(message)) return undefined;
+		const failures = (runtime.primaryRateLimitBackoff?.failures ?? 0) + 1;
+		const backoffMs = Math.min(PRIMARY_BACKOFF_BASE_MS * 2 ** (failures - 1), PRIMARY_BACKOFF_MAX_MS);
+		runtime.primaryRateLimitBackoff = { until: Date.now() + backoffMs, failures };
+		return backoffMs;
+	};
+
+	return { resolve, resolveFallback, onPrimarySuccess, onPrimaryRateLimit };
 }
 
 /**
@@ -261,7 +288,9 @@ async function runStageWithFallback<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	try {
-		return await work(resolved);
+		const result = await work(resolved);
+		if (resolved.fallbackUsed !== true) resolver.onPrimarySuccess();
+		return result;
 	} catch (primaryError) {
 		// An aborted run (consolidateWhenIdle yielding to the session) is not a
 		// model failure: retrying with the fallback would defeat the abort.
@@ -270,14 +299,20 @@ async function runStageWithFallback<T>(
 		const fallback = await resolver.resolveFallback(stage);
 		if (!fallback) throw primaryError;
 		const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
+		const backoffMs = resolver.onPrimaryRateLimit(message);
 		debugLog(`${stage}.fallback_retry`, {
 			primaryError: message,
+			backoffMs,
 			provider: (fallback.model as { provider?: string })?.provider,
 			id: (fallback.model as { id?: string })?.id,
 		});
 		if (ctx.hasUI && ctx.ui) {
+			const shortMessage = formatNotifyError(message);
+			const detail = backoffMs
+				? `using fallback for ${Math.round(backoffMs / 60_000)}m`
+				: "retrying with fallback model";
 			ctx.ui.notify(
-				`Observational memory: ${stage} failed (${message}); retrying with fallback model`,
+				`Observational memory: ${stage} failed (${shortMessage}); ${detail}`,
 				"warning",
 			);
 		}
